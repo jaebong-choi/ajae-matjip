@@ -730,8 +730,16 @@
       font-size: 12px;
       font-weight: 700;
       white-space: nowrap;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
       transform: translate(-50%, -50%);
+      cursor: pointer;
+      transition: transform 0.12s ease, background-color 0.12s ease;
+    }
+    .ajae-pin:hover {
+      z-index: 999 !important;
+      background: var(--ink);
+      color: var(--surface);
+      transform: translate(-50%, -56%);
     }
     .ajae-pin.active, .ajae-pin.stamped {
       background: #C83E2B;
@@ -751,12 +759,19 @@
       font-size: 12px;
       font-weight: 700;
       white-space: nowrap;
-      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.24);
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.26);
       transform: translate(-50%, -50%);
+      cursor: pointer;
+    }
+    .ajae-cluster:hover {
+      background: #C83E2B;
     }
     .ajae-cluster b {
       color: #FF8A7A;
       font-variant-numeric: tabular-nums;
+    }
+    .ajae-cluster:hover b {
+      color: #FFFFFF;
     }
 
     /* 모바일 지도 토글 버튼 */
@@ -1381,9 +1396,56 @@
     let kakaoMap = null;
     let kakaoOverlays = [];
     let googleMap = null;
-    let googleMarkers = [];
+    let googleOverlays = [];
+    let googleUserMarker = null;
+    let googleIdleTimer = null;
     let currentFilteredList = [];
     const pinElements = new Map();
+
+    // 구글맵용 커스텀 알약 이름표·클러스터 HTML 오버레이 생성기
+    function createGooglePillOverlay(lat, lng, html, titleText, onClick) {
+      class PillOverlay extends google.maps.OverlayView {
+        constructor() {
+          super();
+          this.pos = new google.maps.LatLng(lat, lng);
+          this.div = null;
+        }
+        onAdd() {
+          const wrap = document.createElement('div');
+          wrap.style.position = 'absolute';
+          wrap.style.cursor = 'pointer';
+          if (titleText) wrap.title = titleText;
+          wrap.innerHTML = html;
+          wrap.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (onClick) onClick();
+          });
+          wrap.addEventListener('mouseenter', () => { wrap.style.zIndex = '999'; });
+          wrap.addEventListener('mouseleave', () => { wrap.style.zIndex = ''; });
+          this.div = wrap;
+          this.getPanes().overlayMouseTarget.appendChild(wrap);
+        }
+        draw() {
+          if (!this.div) return;
+          const proj = this.getProjection();
+          if (!proj) return;
+          const pt = proj.fromLatLngToDivPixel(this.pos);
+          if (pt) {
+            this.div.style.left = `${pt.x}px`;
+            this.div.style.top = `${pt.y}px`;
+          }
+        }
+        onRemove() {
+          if (this.div && this.div.parentNode) {
+            this.div.parentNode.removeChild(this.div);
+          }
+          this.div = null;
+        }
+      }
+      const ov = new PillOverlay();
+      ov.setMap(googleMap);
+      return ov;
+    }
 
     function initMapEngine() {
       if (MAP_CONFIG.kakaoAppKey) {
@@ -1396,7 +1458,7 @@
               center: new kakao.maps.LatLng(36.45, 128.05),
               level: 12
             });
-            kakao.maps.event.addListener(kakaoMap, 'zoom_changed', () => renderMapMarkers(currentFilteredList, false));
+            kakao.maps.event.addListener(kakaoMap, 'idle', () => renderMapMarkers(currentFilteredList, false));
             renderMapMarkers(currentFilteredList, true);
           });
         };
@@ -1417,9 +1479,14 @@
             zoom: 7,
             mapTypeControl: false,
             streetViewControl: false,
-            fullscreenControl: true
+            fullscreenControl: true,
+            gestureHandling: 'greedy'
           });
-          googleMap.addListener('zoom_changed', () => renderMapMarkers(currentFilteredList, false));
+          // 드래그·줌 애니메이션이 멈춘 직후 한 번만 갱신하여 버퍼링 제거
+          googleMap.addListener('idle', () => {
+            clearTimeout(googleIdleTimer);
+            googleIdleTimer = setTimeout(() => renderGoogleOverlays(currentFilteredList), 90);
+          });
           renderMapMarkers(currentFilteredList, true);
         };
         script.onerror = initLeafletFallback;
@@ -1457,7 +1524,7 @@
       });
 
       leafletLayer = L.layerGroup().addTo(leafletMap);
-      leafletMap.on('zoomend', () => drawLeafletMarkers(currentFilteredList));
+      leafletMap.on('moveend', () => drawLeafletMarkers(currentFilteredList));
 
       // 창 크기 변화나 레이아웃 전환 시 지도 캔버스 크기 자동 갱신
       if ('ResizeObserver' in window) {
@@ -1513,7 +1580,7 @@
         googleMap.setCenter({ lat, lng });
         googleMap.setZoom(zoomLevel);
       } else if (mapProvider === 'svg-fallback') {
-        renderSvgKoreaMap(list);
+        renderSvgKoreaMap(currentFilteredList);
       } else if (leafletMap) {
         leafletMap.setView([lat, lng], zoomLevel);
       }
@@ -1555,8 +1622,10 @@
           m.on('click', () => leafletMap.setView([c.lat, c.lng], zoom <= 7 ? 9 : 12));
         });
       } else {
-        // 개별 마커 표시 (성능 유지를 위해 현재 화면 내 상위 120개까지 선명하게 노출)
-        list.slice(0, 120).forEach((item) => {
+        // 현재 지도 화면 안에 들어오는 식당만 누락 없이 전체 렌더링 (Viewport Culling)
+        const bounds = leafletMap.getBounds().pad(0.15);
+        const visibleItems = list.filter((item) => bounds.contains([item.lat, item.lng]));
+        visibleItems.forEach((item) => {
           const isStamped = stampedIds.includes(item.id);
           const dispName = lang === 'en' ? item.nameEn : item.name;
           const icon = L.divIcon({
@@ -1581,6 +1650,69 @@
       }
     }
 
+    // 구글맵 전용 화면 영역 기반 알약 이름표·클러스터 렌더러 (누락·버퍼링 방지)
+    function renderGoogleOverlays(list) {
+      if (!googleMap) return;
+      googleOverlays.forEach((ov) => ov.setMap(null));
+      googleOverlays = [];
+      if (googleUserMarker) {
+        googleUserMarker.setMap(null);
+        googleUserMarker = null;
+      }
+
+      const zoom = googleMap.getZoom() || 7;
+      const bounds = googleMap.getBounds();
+
+      // 줌 11 이하이면서 식당이 많을 때는 권역(<=7) 또는 시군구(8~11) 알약 클러스터로 묶음
+      if (zoom <= 11 && list.length > 18) {
+        const clusters = groupByRegion(list, zoom <= 7);
+        clusters.forEach((c) => {
+          if (bounds && !bounds.contains(new google.maps.LatLng(c.lat, c.lng))) return;
+          const html = `<div class="ajae-cluster"><span>${esc(c.label)}</span><b>${c.count}</b></div>`;
+          const ov = createGooglePillOverlay(c.lat, c.lng, html, `${c.label} (${c.count}곳)`, () => {
+            googleMap.setCenter({ lat: c.lat, lng: c.lng });
+            googleMap.setZoom(zoom <= 7 ? 10 : 13);
+          });
+          googleOverlays.push(ov);
+        });
+      } else {
+        // 줌 12 이상이거나 검색 결과가 적을 때: 현재 지도 화면 안의 모든 식당을 상호명 알약 핀으로 누락 없이 표시
+        const inView = bounds
+          ? list.filter((item) => bounds.contains(new google.maps.LatLng(item.lat, item.lng)))
+          : list;
+        inView.forEach((item) => {
+          const isStamped = stampedIds.includes(item.id);
+          const dispName = lang === 'en' ? item.nameEn : item.name;
+          const menuText = lang === 'en' ? (item.menuEn || item.menu) : item.menu;
+          const html = `<div class="ajae-pin ${isStamped ? 'stamped' : ''} ${state.activeId === item.id ? 'active' : ''}">${esc(dispName)}</div>`;
+          const ov = createGooglePillOverlay(
+            item.lat,
+            item.lng,
+            html,
+            `${dispName} · ${menuText}`,
+            () => openDetailModal(item.id, false)
+          );
+          googleOverlays.push(ov);
+        });
+      }
+
+      if (state.userLoc) {
+        googleUserMarker = new google.maps.Marker({
+          position: { lat: state.userLoc.lat, lng: state.userLoc.lng },
+          map: googleMap,
+          title: lang === 'en' ? 'My Location' : '내 현재 위치',
+          icon: {
+            path: google.maps.SymbolPath.CIRCLE,
+            scale: 7,
+            fillColor: '#2563EB',
+            fillOpacity: 1,
+            strokeColor: '#FFFFFF',
+            strokeWeight: 2.5
+          }
+        });
+      }
+    }
+
     function renderMapMarkers(list, fitBoundsNow) {
       currentFilteredList = list;
       if (mapProvider === 'kakao' && kakaoMap) {
@@ -1601,68 +1733,29 @@
             kakaoOverlays.push(ov);
           });
         } else {
-          list.slice(0, 120).forEach((item) => {
+          const kb = kakaoMap.getBounds();
+          list.forEach((item) => {
+            const pos = new kakao.maps.LatLng(item.lat, item.lng);
+            if (kb && !kb.contain(pos)) return;
             const el = document.createElement('div');
             el.className = `ajae-pin ${stampedIds.includes(item.id) ? 'stamped' : ''}`;
             el.textContent = lang === 'en' ? item.nameEn : item.name;
             el.onclick = () => openDetailModal(item.id, false);
-            const ov = new kakao.maps.CustomOverlay({ position: new kakao.maps.LatLng(item.lat, item.lng), content: el });
+            const ov = new kakao.maps.CustomOverlay({ position: pos, content: el });
             ov.setMap(kakaoMap);
             kakaoOverlays.push(ov);
           });
         }
       } else if (mapProvider === 'google' && googleMap) {
-        googleMarkers.forEach((m) => m.setMap(null));
-        googleMarkers = [];
-        const zoom = googleMap.getZoom() || 7;
-        if (zoom <= 9 && list.length > 18) {
-          groupByRegion(list, zoom <= 7).forEach((c) => {
-            const m = new google.maps.Marker({
-              position: { lat: c.lat, lng: c.lng },
-              map: googleMap,
-              label: { text: `${c.label} ${c.count}`, color: '#FFFFFF', fontSize: '12px', fontWeight: 'bold' },
-              icon: {
-                path: google.maps.SymbolPath.CIRCLE,
-                scale: 22,
-                fillColor: '#1C1917',
-                fillOpacity: 0.92,
-                strokeColor: '#FAF8F5',
-                strokeWeight: 2
-              }
-            });
-            m.addListener('click', () => {
-              googleMap.setCenter({ lat: c.lat, lng: c.lng });
-              googleMap.setZoom(zoom <= 7 ? 9 : 12);
-            });
-            googleMarkers.push(m);
-          });
-        } else {
-          list.slice(0, 150).forEach((item) => {
-            const isStamped = stampedIds.includes(item.id);
-            const m = new google.maps.Marker({
-              position: { lat: item.lat, lng: item.lng },
-              map: googleMap,
-              title: lang === 'en' ? item.nameEn : item.name,
-              icon: {
-                path: google.maps.SymbolPath.CIRCLE,
-                scale: 9,
-                fillColor: isStamped ? '#C83E2B' : '#1C1917',
-                fillOpacity: 1,
-                strokeColor: '#FFFFFF',
-                strokeWeight: 2
-              }
-            });
-            m.addListener('click', () => openDetailModal(item.id, false));
-            googleMarkers.push(m);
-          });
-        }
         if (fitBoundsNow && list.length > 0 && !state.userLoc) {
           const bounds = new google.maps.LatLngBounds();
           list.forEach((i) => bounds.extend({ lat: i.lat, lng: i.lng }));
           googleMap.fitBounds(bounds);
+        } else {
+          renderGoogleOverlays(list);
         }
       } else if (mapProvider === 'svg-fallback') {
-        renderSvgKoreaMap(list);
+        renderSvgKoreaMap(currentFilteredList);
       } else if (leafletMap) {
         if (fitBoundsNow && list.length > 0 && !state.userLoc) {
           const bounds = list.map((i) => [i.lat, i.lng]);
