@@ -1307,6 +1307,7 @@
         ...r,
         region1: g ? g[0] : '기타',
         region2,
+        metro: metro || '',
         cuisine,
         dish,
         label,
@@ -1779,7 +1780,8 @@
       else if (state.collection === 'saved') list = list.filter((r) => savedIds.includes(r.id));
 
       if (state.region1 !== 'all') list = list.filter((r) => r.region1 === state.region1);
-      if (state.region2 !== 'all') list = list.filter((r) => r.region2 === state.region2);
+      if (state.region2.startsWith('metro:')) list = list.filter((r) => r.metro === state.region2.slice(6));
+      else if (state.region2 !== 'all') list = list.filter((r) => r.region2 === state.region2);
       if (state.cuisine !== 'all') list = list.filter((r) => r.cuisine === state.cuisine);
       if (state.dish !== 'all') list = list.filter((r) => r.dish === state.dish);
       if (q) list = list.filter((r) => r.hay.includes(q));
@@ -2109,10 +2111,23 @@
         return;
       }
       r2Sel.style.display = 'inline-block';
-      const subAreas = [...new Set(PLACES_DATA.filter((r) => r.region1 === state.region1).map((r) => r.region2))]
-        .sort((a, b) => a.localeCompare(b, 'ko'));
-      r2Sel.innerHTML = `<option value="all">${T().areaAll}</option>` +
-        subAreas.map((a) => `<option value="${a}" ${state.region2 === a ? 'selected' : ''}>${lang === 'en' ? romanize(a) : a}</option>`).join('');
+      const inR1 = PLACES_DATA.filter((r) => r.region1 === state.region1);
+      const subAreas = [...new Set(inR1.map((r) => r.region2))].sort((a, b) => a.localeCompare(b, 'ko'));
+      const opt = (value, text) => `<option value="${value}" ${state.region2 === value ? 'selected' : ''}>${text}</option>`;
+      const areaText = (a) => (lang === 'en' ? romanize(a) : a);
+
+      // 시·도 단위 일반 지역은 그대로, 광역시는 묶음으로 보여 주고 맨 위에 'OO 전체'를 둔다
+      let html = opt('all', T().areaAll);
+      html += subAreas.filter((a) => !inR1.some((r) => r.region2 === a && r.metro)).map((a) => opt(a, areaText(a))).join('');
+      const metros = [...new Set(inR1.filter((r) => r.metro).map((r) => r.metro))].sort((a, b) => a.localeCompare(b, 'ko'));
+      metros.forEach((m) => {
+        const count = inR1.filter((r) => r.metro === m).length;
+        const mText = lang === 'en' ? `${romanize(m)} (All, ${count})` : `${m} 전체 (${count})`;
+        html += `<optgroup label="${areaText(m)}">` + opt(`metro:${m}`, mText) +
+          subAreas.filter((a) => inR1.some((r) => r.region2 === a && r.metro === m)).map((a) => opt(a, areaText(a))).join('') +
+          '</optgroup>';
+      });
+      r2Sel.innerHTML = html;
     }
 
     function renderThemeIcon() {
